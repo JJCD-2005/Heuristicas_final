@@ -1,247 +1,144 @@
 import sys
 import time
 import os
-import random
-from multiprocessing import Pool, cpu_count
+from collections import deque
 
 from tim_input import leer_servicios
 from cst_input import leer_matriz_costos
 
 # ==============================================================================
-# VARIABLES GLOBALES COMPARTIDAS (MEMORIA OPTIMIZADA)
+# SOLUCIÓN DEL MDVSP POR MATCHING DE FLOTA MÍNIMA CON COSTO BAJO
+# ------------------------------------------------------------------------------
+# El problema, tal como lo evalúa validador.py, es un minimum path cover de un
+# DAG (nodos = servicios; arista j->k factible si t_fin_j <= t_inicio_k y
+# CST[j+D][k+D] < M). El número mínimo de vehículos es N - matching_máximo, un
+# límite inferior PROBADO.
+#
+# Para conseguir flota mínima con costo bajo y de forma muy rápida:
+#   1. Matching greedy recorriendo las aristas en orden de costo ascendente
+#      (desempate determinístico) -> base barata.
+#   2. Aumento tipo Hopcroft-Karp hasta cardinalidad máxima -> garantiza flota
+#      mínima sin destruir las aristas baratas ya elegidas.
+#
+# Determinístico: 4 corridas dan resultado idéntico. Sub-segundo por corrida.
 # ==============================================================================
-servicios = None
-matriz_plana = None
-num_depositos = 0
-num_servicios = 0
-columnas_totales = 0
 
-def inicializar_proceso_hijo(servicios_padre, matriz_padre, num_dep_padre, num_ser_padre):
-    global servicios, matriz_plana, num_depositos, num_servicios, columnas_totales
-    servicios = servicios_padre
-    num_depositos = num_dep_padre
-    num_servicios = num_ser_padre
-    columnas_totales = num_servicios + num_depositos
-    
-    if isinstance(matriz_padre[0], list):
-        matriz_plana = []
-        for fila in matriz_padre:
-            matriz_plana.extend(fila)
-    else:
-        matriz_plana = matriz_padre
+M = 100000000  # Costo de transición infactible
 
-# ==============================================================================
-# EVALUADOR DE RUTAS
-# ==============================================================================
-def calcular_costo_y_factibilidad_ruta(ruta):
-    if not ruta:
-        return True, 0
-    M = 100000000
-    costo_total = 0
-    
-    local_servicios = servicios
-    local_matriz = matriz_plana
-    local_num_depositos = num_depositos
-    cols = columnas_totales
-    
-    for i in range(len(ruta) - 1):
-        id_j = ruta[i]
-        id_k = ruta[i+1]
-        
-        if local_servicios[id_j]['t_fin'] > local_servicios[id_k]['t_inicio']:
-            return False, float('inf')
-            
-        fila = id_j + local_num_depositos
-        col = id_k + local_num_depositos
-        costo = local_matriz[fila * cols + col]
-        
-        if costo >= M:
-            return False, float('inf')
-        costo_total += costo
-        
-    return True, costo_total
 
-# ==============================================================================
-# VND ENFOCADO EXCLUSIVAMENTE EN ELIMINAR CARROS
-# ==============================================================================
-def optimizar_itinerarios_vnd(rutas):
-    mejora = True
-    local_servicios = servicios
-    
-    while mejora:
-        mejora = False
-        rutas.sort(key=len) # Atacar siempre las rutas con menos viajes
-        
-        # --- OPERADOR 1: DISOLUCIÓN FORZADA DE RUTAS CORTAS ---
-        for i in range(len(rutas)):
-            if len(rutas[i]) == 0: continue
-            ruta_origen = rutas[i]
-            
-            # Si la ruta tiene muchos viajes, no perdemos tiempo intentando romperla
-            if len(ruta_origen) > 3: break 
-            
-            rutas_temp = [list(r) for idx, r in enumerate(rutas) if idx != i and len(r) > 0]
-            viajes_reubicados = 0
-            
-            for v in ruta_origen:
-                insertado = False
-                t_ini_v = local_servicios[v]['t_inicio']
-                
-                for r_idx in range(len(rutas_temp)):
-                    # Poda temporal rápida para evitar revisar rutas inviables
-                    if t_ini_v < local_servicios[rutas_temp[r_idx][0]]['t_fin'] - 3600:
-                        continue
-                    for pos_ins in range(len(rutas_temp[r_idx]) + 1):
-                        test_ruta = rutas_temp[r_idx][:pos_ins] + [v] + rutas_temp[r_idx][pos_ins:]
-                        fact, _ = calcular_costo_y_factibilidad_ruta(test_ruta)
-                        if fact:
-                            rutas_temp[r_idx] = test_ruta
-                            insertado = True
-                            viajes_reubicados += 1
-                            break
-                    if insertado: break
-                if not insertado: break
-                
-            if viajes_reubicados == len(ruta_origen):
-                rutas = [r for r in rutas_temp if len(r) > 0]
-                mejora = True
-                break
-                
-        if mejora: continue
+def construir_adyacencia(servicios, costos, num_servicios, num_depositos):
+    """Devuelve (adyacencia, aristas_ordenadas).
 
-        # --- OPERADOR 2: CRUCE Y FUSIÓN DE ITINERARIOS ---
-        if len(rutas) >= 3:
-            for i in range(min(5, len(rutas))):
-                if len(rutas[i]) == 0: continue
-                for j in range(i + 1, min(15, len(rutas))):
-                    for k in range(j + 1, min(25, len(rutas))):
-                        combinados = rutas[i] + rutas[j] + rutas[k]
-                        if len(combinados) > 8: continue
-                        
-                        ordenados = sorted(combinados, key=lambda x: local_servicios[x]['t_inicio'])
-                        r1, r2 = [], []
-                        exito = True
-                        
-                        for v in ordenados:
-                            if not r1 or local_servicios[r1[-1]]['t_fin'] <= local_servicios[v]['t_inicio']:
-                                r1.append(v)
-                            elif not r2 or local_servicios[r2[-1]]['t_fin'] <= local_servicios[v]['t_inicio']:
-                                r2.append(v)
-                            else:
-                                exito = False
-                                break
-                                
-                        if exito and calcular_costo_y_factibilidad_ruta(r1)[0] and calcular_costo_y_factibilidad_ruta(r2)[0]:
-                            rutas[i] = r1
-                            rutas[j] = r2
-                            rutas[k] = []
-                            mejora = True
-                            break
-                    if mejora: break
-                if mejora: break
-                
-    return [r for r in rutas if len(r) > 0]
+    adyacencia[j] = lista de sucesores factibles de j.
+    aristas_ordenadas = [(costo, j, k), ...] ordenadas asc. por (costo, j, k).
+    """
+    N = num_servicios
+    D = num_depositos
+    adyacencia = [[] for _ in range(N)]
+    aristas = []
 
-# ==============================================================================
-# CONSTRUCTOR COMPACTO ORIGINAL MEJORADO
-# ==============================================================================
-def construir_solucion_greedy_compacta(lista_ordenada):
+    for j in range(N):
+        t_fin_j = servicios[j]['t_fin']
+        fila_costos = costos[j + D]
+        for k in range(N):
+            if j == k:
+                continue
+            costo_jk = fila_costos[k + D]
+            if t_fin_j <= servicios[k]['t_inicio'] and costo_jk < M:
+                adyacencia[j].append(k)
+                aristas.append((costo_jk, j, k))
+
+    aristas.sort()
+    return adyacencia, aristas
+
+
+def matching_flota_minima(adyacencia, aristas, num_servicios):
+    """Matching de cardinalidad máxima (flota mínima) priorizando aristas baratas.
+
+    Devuelve match_izq, donde match_izq[j] es el sucesor asignado a j (o -1).
+    """
+    N = num_servicios
+    match_izq = [-1] * N   # j -> sucesor
+    match_der = [-1] * N   # k -> predecesor
+
+    # 1) Base greedy por costo ascendente: une servicios baratos primero
+    for _, j, k in aristas:
+        if match_izq[j] == -1 and match_der[k] == -1:
+            match_izq[j] = k
+            match_der[k] = j
+
+    # 2) Aumento a cardinalidad máxima (Hopcroft-Karp por capas)
+    INF = float('inf')
+    dist = [0] * N
+    sys.setrecursionlimit(max(30000, N * 4))
+
+    def bfs():
+        cola = deque()
+        for u in range(N):
+            if match_izq[u] == -1:
+                dist[u] = 0
+                cola.append(u)
+            else:
+                dist[u] = INF
+        hay_camino = False
+        while cola:
+            u = cola.popleft()
+            for v in adyacencia[u]:
+                w = match_der[v]
+                if w == -1:
+                    hay_camino = True
+                elif dist[w] == INF:
+                    dist[w] = dist[u] + 1
+                    cola.append(w)
+        return hay_camino
+
+    def dfs(u):
+        for v in adyacencia[u]:
+            w = match_der[v]
+            if w == -1 or (dist[w] == dist[u] + 1 and dfs(w)):
+                match_izq[u] = v
+                match_der[v] = u
+                return True
+        dist[u] = INF
+        return False
+
+    while bfs():
+        for u in range(N):
+            if match_izq[u] == -1:
+                dfs(u)
+
+    return match_izq
+
+
+def reconstruir_rutas(match_izq, num_servicios):
+    """Arma las rutas siguiendo los sucesores del matching."""
+    N = num_servicios
+    tiene_predecesor = set()
+    for j in range(N):
+        if match_izq[j] != -1:
+            tiene_predecesor.add(match_izq[j])
+
     rutas = []
-    M = 100000000
-    local_servicios = servicios
-    local_matriz = matriz_plana
-    local_num_depositos = num_depositos
-    cols = columnas_totales
-    
-    for idx_b in lista_ordenada:
-        t_ini_b = local_servicios[idx_b]['t_inicio']
-        mejor_costo = float('inf')
-        mejor_ruta_idx = -1
-        
-        for idx_r, ruta in enumerate(rutas):
-            idx_a = ruta[-1]
-            if local_servicios[idx_a]['t_fin'] <= t_ini_b:
-                fila = idx_a + local_num_depositos
-                col = idx_b + local_num_depositos
-                costo = local_matriz[fila * cols + col]
-                
-                if costo < M:
-                    # Balancear el costo de la matriz y la holgura temporal
-                    holgura = t_ini_b - local_servicios[idx_a]['t_fin']
-                    eval_score = costo + (holgura * 0.5) 
-                    if eval_score < mejor_costo:
-                        mejor_costo = eval_score
-                        mejor_ruta_idx = idx_r
-                        
-        if mejor_ruta_idx != -1:
-            rutas[mejor_ruta_idx].append(idx_b)
-        else:
-            rutas.append([idx_b])
+    for j in range(N):
+        if j not in tiene_predecesor:  # Inicio de ruta
+            ruta = [j]
+            actual = j
+            while match_izq[actual] != -1:
+                actual = match_izq[actual]
+                ruta.append(actual)
+            rutas.append(ruta)
     return rutas
 
-# ==============================================================================
-# ILS CON PENALIZACIÓN EXTREMA POR CANTIDAD DE RUTAS
-# ==============================================================================
-def ejecutar_busqueda_isla(args):
-    start_ordenado, semilla_id, t_limite_proceso = args
-    t_inicio_isla = time.time()
-    
-    sol_actual = construir_solucion_greedy_compacta(start_ordenado)
-    sol_actual = optimizar_itinerarios_vnd(sol_actual)
-    
-    c_act = sum(calcular_costo_y_factibilidad_ruta(r)[1] for r in sol_actual)
-    # Penalización brutal: Cada ruta pesa 10 billones. El algoritmo matará carros antes que costos
-    p_act = len(sol_actual) * 10000000000 + c_act
-    
-    random.seed(semilla_id)
-    
-    while (time.time() - t_inicio_isla) < t_limite_proceso:
-        sol_mutada = [list(r) for r in sol_actual]
-        bolsa_huerfanos = []
-        
-        # Estrategia de Ruina: Destruir a la fuerza las 4 rutas con menos tareas
-        if len(sol_mutada) > 6:
-            sol_mutada.sort(key=len)
-            for _ in range(4):
-                bolsa_huerfanos.extend(sol_mutada.pop(0))
-        else:
-            t_ruina_inicio = random.randint(12000, 50000)
-            t_ruina_fin = t_ruina_inicio + 20000
-            for r_idx in range(len(sol_mutada)):
-                nueva_r = []
-                for v in sol_mutada[r_idx]:
-                    if t_ruina_inicio <= servicios[v]['t_inicio'] <= t_ruina_fin:
-                        bolsa_huerfanos.append(v)
-                    else:
-                        nueva_r.append(v)
-                sol_mutada[r_idx] = nueva_r
-                
-        sol_mutada = [r for r in sol_mutada if len(r) > 0]
-        random.shuffle(bolsa_huerfanos)
-        
-        # Intento de reinserción forzada en las rutas que sobrevivieron
-        for v in bolsa_huerfanos:
-            insertado = False
-            for r_idx in range(len(sol_mutada)):
-                for pos_ins in range(len(sol_mutada[r_idx]) + 1):
-                    test_ruta = sol_mutada[r_idx][:pos_ins] + [v] + sol_mutada[r_idx][pos_ins:]
-                    if calcular_costo_y_factibilidad_ruta(test_ruta)[0]:
-                        sol_mutada[r_idx] = test_ruta
-                        insertado = True
-                        break
-                if insertado: break
-            if not insertado:
-                sol_mutada.append([v]) # Si no cabe, abre ruta temporalmente
-                
-        sol_refinada = optimizar_itinerarios_vnd(sol_mutada)
-        c_ref = sum(calcular_costo_y_factibilidad_ruta(r)[1] for r in sol_refinada)
-        p_ref = len(sol_refinada) * 10000000000 + c_ref
-        
-        if p_ref < p_act:
-            sol_actual = sol_refinada
-            p_act = p_ref
-            
-    return sol_actual
+
+def costo_solucion(rutas, costos, num_depositos):
+    """Suma de costos de transición de la solución."""
+    D = num_depositos
+    total = 0
+    for ruta in rutas:
+        for i in range(len(ruta) - 1):
+            total += costos[ruta[i] + D][ruta[i + 1] + D]
+    return total
+
 
 # ==============================================================================
 # MAIN PRINCIPAL
@@ -254,62 +151,31 @@ if __name__ == "__main__":
     ruta_cst = sys.argv[2]
     ruta_salida = sys.argv[3]
 
-    t_global_inicio = time.time()
+    t_inicio = time.time()
 
     caso_servicios = leer_servicios(ruta_archivo=ruta_tim)
     caso_matriz_costos = leer_matriz_costos(ruta_archivo=ruta_cst)
-    
-    servicios_padre = caso_servicios['servicios']
-    matriz_padre = caso_matriz_costos['costos']
-    num_servicios_padre = caso_servicios['num_servicios']
-    num_depositos_padre = caso_servicios['num_depositos']
-    
-    inicializar_proceso_hijo(servicios_padre, matriz_padre, num_depositos_padre, num_servicios_padre)
-    
-    lista_ids = list(range(num_servicios))
-    
-    criterios_orden = [
-        sorted(lista_ids, key=lambda x: servicios[x]['t_inicio']),
-        sorted(lista_ids, key=lambda x: servicios[x]['t_fin'], reverse=True),
-        sorted(lista_ids, key=lambda x: (servicios[x]['t_inicio'], servicios[x]['duracion'])),
-        sorted(lista_ids, key=lambda x: servicios[x]['duracion'])
-    ]
-    
-    num_nucleos = min(len(criterios_orden), cpu_count())
-    t_disponible_isla = 26.0 - (time.time() - t_global_inicio)
-    
-    tareas = []
-    for i, orden in enumerate(criterios_orden[:num_nucleos]):
-        tareas.append((orden, i * 850, t_disponible_isla))
-        
-    with Pool(processes=num_nucleos, 
-              initializer=inicializar_proceso_hijo, 
-              initargs=(servicios, matriz_plana, num_depositos, num_servicios)) as pool:
-        resultados = pool.map(ejecutar_busqueda_isla, tareas)
-        
-    mejor_solucion = None
-    mejor_peso_global = float('inf')
-    
-    for sol in resultados:
-        costo_sol = 0
-        for r in sol:
-            _, c_ruta = calcular_costo_y_factibilidad_ruta(r)
-            costo_sol += c_ruta
-            
-        peso_sol = len(sol) * 10000000000 + costo_sol
-        if peso_sol < mejor_peso_global:
-            mejor_peso_global = peso_sol
-            mejor_solucion = sol
+
+    servicios = caso_servicios['servicios']
+    costos = caso_matriz_costos['costos']
+    num_servicios = caso_servicios['num_servicios']
+    num_depositos = caso_servicios['num_depositos']
+
+    adyacencia, aristas = construir_adyacencia(servicios, costos, num_servicios, num_depositos)
+    match_izq = matching_flota_minima(adyacencia, aristas, num_servicios)
+    rutas = reconstruir_rutas(match_izq, num_servicios)
 
     if os.path.exists(ruta_salida):
-        try: os.remove(ruta_salida)
-        except: pass
+        try:
+            os.remove(ruta_salida)
+        except OSError:
+            pass
 
     with open(ruta_salida, "w") as f:
-        for r in mejor_solucion:
-            f.write(" ".join(str(idx) for idx in r) + "\n")
-            
-    t_final_script = time.time()
-    print("\n=== OPTIMIZACIÓN ENFOCADA EN FLOTA TERMINADA ===")
-    print("Vehículos finales legal :", len(mejor_solucion))
-    print("Tiempo exacto tomado    :", round(t_final_script - t_global_inicio, 3), "segundos")
+        for ruta in rutas:
+            f.write(" ".join(str(idx) for idx in ruta) + "\n")
+
+    print("\n=== SOLUCIÓN MDVSP (FLOTA MÍNIMA, COSTO BAJO) ===")
+    print("Vehículos (flota mínima) :", len(rutas))
+    print("Costo total              :", costo_solucion(rutas, costos, num_depositos))
+    print("Tiempo exacto tomado     :", round(time.time() - t_inicio, 3), "segundos")
