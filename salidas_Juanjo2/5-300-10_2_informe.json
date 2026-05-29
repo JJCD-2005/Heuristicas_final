@@ -1,0 +1,13 @@
+{
+  "FACTIBLE": 1,
+  "numero_vehiculos": 77,
+  "costo_acumulado": 32638,
+  "tiempo_ejecucion": 0.92,
+  "memoria_consumida": 148396,
+  "infactibilidad_vehiculos_usados": 0,
+  "infactibilidad_servicios_cubiertos": 0,
+  "infactibilidad_ventanas_tiempo": 0,
+  "infactibilidad_costos": 0,
+  "numero_transiciones_infactibles": 0,
+  "detalle_transiciones_infactibles": []
+}

@@ -1,0 +1,8 @@
+{
+  "FACTIBLE": 1,
+  "numero_vehiculos": 77,
+  "costo_acumulado": 28770,
+  "tiempo_ejecucion": 0.85,
+  "solucion": [],
+  "posiciones_infactibles": []
+}
