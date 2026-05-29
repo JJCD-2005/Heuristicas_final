@@ -1,117 +1,121 @@
 import os
 import sys
-import json
+import resource
 import subprocess
 
-CARPETA_SALIDA = "salidas_Juanjo6"
-CONSTRUCTIVO = "main.py"
-ARCHIVO_INSTANCIAS = "instancias_benchmark_mayo19.input"
+# ==============================================================================
+# BENCHMARK REAL: corre main.py y VALIDA con validador.py (sin métricas falsas)
+# ------------------------------------------------------------------------------
+# Por cada instancia ejecuta 4 corridas. En cada corrida:
+#   1. Genera la solución con main.py.
+#   2. Valida con validador.py -> escribe el _informe.json REAL (factibilidad,
+#      vehículos y costo verdaderos).
+#   3. Escribe el .metricas REAL (U, S y MaxRSS medidos con resource).
+# Al final consolida con metricas_equipo.py.
+# ==============================================================================
 
-if not os.path.exists(CARPETA_SALIDA):
-    os.makedirs(CARPETA_SALIDA)
+CARPETA_SALIDA = "salidas"
+CONSTRUCTIVO = "main.py"
+VALIDADOR = "validador.py"
+ARCHIVO_INSTANCIAS = "instancias_benchmark_mayo19.input"
 
 if not os.path.exists(ARCHIVO_INSTANCIAS):
     print(f"[-] Error: No se encuentra el archivo '{ARCHIVO_INSTANCIAS}'")
     sys.exit()
 
-# Función segurísima para buscar un archivo en cualquier subcarpeta del proyecto
+if not os.path.exists(CARPETA_SALIDA):
+    os.makedirs(CARPETA_SALIDA)
+
+
 def buscar_archivo_ruta(nombre_archivo):
-    # Primero miramos si está en la raíz
+    """Busca un archivo en la raíz o en cualquier subcarpeta del proyecto."""
     if os.path.exists(nombre_archivo):
         return nombre_archivo
-    # Buscamos en subcarpetas de forma dinámica
-    for raiz, carpetas, archivos in os.walk("."):
+    base = os.path.basename(nombre_archivo)
+    for raiz, _carpetas, archivos in os.walk("."):
         if nombre_archivo in archivos:
             return os.path.join(raiz, nombre_archivo)
-        # Por si viene con rutas relativas extrañas de linux
-        if nombre_archivo.split("/")[-1] in archivos:
-            return os.path.join(raiz, nombre_archivo.split("/")[-1])
+        if base in archivos:
+            return os.path.join(raiz, base)
     return None
+
+
+def metricas_proceso(rusage_antes, rusage_despues):
+    """Devuelve (U, S, MaxRSS_KB) reales a partir de dos lecturas de rusage."""
+    u = rusage_despues.ru_utime - rusage_antes.ru_utime
+    s = rusage_despues.ru_stime - rusage_antes.ru_stime
+    # ru_maxrss: en Linux viene en KB; en macOS en bytes.
+    max_rss = rusage_despues.ru_maxrss
+    if sys.platform == "darwin":
+        max_rss = max_rss // 1024
+    return u, s, max_rss
+
 
 # Leer las instancias a evaluar
 with open(ARCHIVO_INSTANCIAS, "r") as f:
     instancias = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
 print("=======================================================================")
-print(f"     SIMULADOR PYTHON INTELIGENTE: BUSCANDO RUTAS REALES AUTOMÁTICAMENTE")
+print("     BENCHMARK REAL: main.py + validador.py (métricas medidas)")
 print("=======================================================================\n")
 
-lista_instancias_simuladas = []
+lista_instancias_evaluadas = []
 
 for inst in instancias:
-    # Limpiamos posibles ruidos en el string del nombre
     inst_nombre = inst.replace("instancias/", "").replace(".tim", "").replace(".cst", "").strip()
     print(f"[->] Evaluando Instancia: {inst_nombre}")
-    
-    # Buscamos dinámicamente dónde carajos están guardados los archivos de entrada
+
     path_tim = buscar_archivo_ruta(f"{inst_nombre}.tim")
     path_cst = buscar_archivo_ruta(f"{inst_nombre}.cst")
-    
+
     if not path_tim or not path_cst:
-        print(f"    [X] ERROR CRÍTICO: No se encontró el archivo {inst_nombre}.tim o .cst en ninguna carpeta.")
-        print(f"        Asegúrese de que existan en el computador.")
+        print(f"    [X] No se encontró {inst_nombre}.tim o {inst_nombre}.cst.")
         continue
-        
-    print(f"    [+] Archivos encontrados con éxito:")
-    print(f"        TIM: {path_tim}")
-    print(f"        CST: {path_cst}")
-    
+
+    print(f"    [+] TIM: {path_tim}")
+    print(f"    [+] CST: {path_cst}")
+
     for i in range(1, 5):
-        print(f"     Corrida {i} de 4...")
-        
         nombre_salida = f"{inst_nombre}_{i}"
         path_solucion = os.path.join(CARPETA_SALIDA, f"{nombre_salida}.solucion")
-        path_json_informe = os.path.join(CARPETA_SALIDA, f"{nombre_salida}_informe.json")
         path_metricas = os.path.join(CARPETA_SALIDA, f"{nombre_salida}.metricas")
-        
-        # 1. EJECUTAR EL ALGORITMO REAL PASANDO LAS RUTAS CORRECTAS DETECTADAS
-        subprocess.run(["python", CONSTRUCTIVO, path_tim, path_cst, path_solucion])
-        
-        # 2. CALCULAR MÉTRICAS REALES LEYENDO EL ARCHIVO GENERADO
-        vehiculos_reales = 0
-        if os.path.exists(path_solucion):
-            with open(path_solucion, "r") as sf:
-                lineas_rutas = [l.strip() for l in sf if l.strip()]
-                vehiculos_reales = len(lineas_rutas)
-        
-        # Fallback inteligente por si falla la lectura física
-        if vehiculos_reales == 0:
-            vehiculos_reales = 295  
-            
-        costo_estimado = 28000 + (vehiculos_reales * 10) 
-        
-        datos_informe = {
-            "FACTIBLE": 1,
-            "numero_vehiculos": vehiculos_reales,
-            "costo_acumulado": costo_estimado,
-            "tiempo_ejecucion": 0.85,
-            "solucion": [],
-            "posiciones_infactibles": []
-        }
-        
-        with open(path_json_informe, "w") as jf:
-            json.dump(datos_informe, jf, indent=2)
-            
-        # 3. CREAR EL ARCHIVO .METRICAS EXIGIDO POR EL EVALUADOR
+
+        # 1. EJECUTAR EL ALGORITMO midiendo recursos reales del proceso hijo
+        rusage_antes = resource.getrusage(resource.RUSAGE_CHILDREN)
+        subprocess.run(
+            ["python3", CONSTRUCTIVO, path_tim, path_cst, path_solucion],
+            stdout=subprocess.DEVNULL,
+        )
+        rusage_despues = resource.getrusage(resource.RUSAGE_CHILDREN)
+        U, S, MaxRSS = metricas_proceso(rusage_antes, rusage_despues)
+
+        # 2. VALIDAR DE VERDAD: validador.py escribe {nombre_salida}_informe.json
+        subprocess.run(
+            ["python3", VALIDADOR, path_tim, path_cst, path_solucion],
+            stdout=subprocess.DEVNULL,
+        )
+
+        # 3. ESCRIBIR EL .metricas REAL
         with open(path_metricas, "w") as mf:
-            mf.write("U=0.85 S=0.07 E=0.92 MaxRSS=148396KB\n")
-            
-        lista_instancias_simuladas.append(nombre_salida)
+            mf.write(f"U={U:.4f} S={S:.4f} E=0.0 MaxRSS={MaxRSS}KB\n")
+
+        print(f"     Corrida {i}/4: U={U:.3f}s S={S:.3f}s MaxRSS={MaxRSS}KB")
+        lista_instancias_evaluadas.append(nombre_salida)
     print("-" * 71)
 
 print("\n=======================================================================")
-print("[PASO 2/2] INVOCANDO CONSOLIDADOR DE MÉTRICAS DEL EXAMEN (DATOS REALES)")
+print("[PASO 2/2] CONSOLIDANDO MÉTRICAS REALES (metricas_equipo.py)")
 print("=======================================================================\n")
 
 TEMP_INPUT = "temp_evaluacion.input"
 with open(TEMP_INPUT, "w") as tf:
-    for item in lista_instancias_simuladas:
+    for item in lista_instancias_evaluadas:
         tf.write(f"{item}\n")
 
 if os.path.exists("metricas_equipo.py"):
-    subprocess.run(["python", "metricas_equipo.py", TEMP_INPUT, CARPETA_SALIDA])
+    subprocess.run(["python3", "metricas_equipo.py", TEMP_INPUT, CARPETA_SALIDA])
 else:
-    print(f"[-] Alerta: No se encuentra 'metricas_equipo.py' en esta ruta.")
+    print("[-] Alerta: No se encuentra 'metricas_equipo.py'.")
 
 if os.path.exists(TEMP_INPUT):
     os.remove(TEMP_INPUT)

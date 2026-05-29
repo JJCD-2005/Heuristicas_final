@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.pyc
+
+# Salidas y artefactos de ejecución
+salidas/
+*.solucion
+*_informe.json
+*.metricas
+temp_evaluacion.input
